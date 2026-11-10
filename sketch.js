@@ -15,14 +15,14 @@ let faceTrackingStarted = false;
 let faceRegions = [];
 let faceStatus = 'Waiting for webcam permission...';
 let regions = [];
-let dragStart = null;
 let nextRegionColor = 0;
-let interaction = null;
-let pendingClick = null;
-const clickDelay = 400;
+const mousePointer = createPointer('mouse');
 const faceSmoothingMs = 90; // Higher values are smoother but follow more slowly.
 const faceMinConfidence = 0.8;
 const faceConfirmFrames = 3;
+const handSmoothingMs = 45;
+const pinchCloseRatio = 0.35;
+const pinchOpenRatio = 0.55;
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
@@ -78,7 +78,8 @@ function startHandTracking() {
         updateHands(data.hands);
         handBusy = false;
         handTrackingStats = { backend: data.backend, inferenceMs: data.inferenceMs };
-        handStatus = hands.length ? `Hands detected: ${hands.length}` : 'Hand tracking ready — no hand detected';
+        const count = hands.filter(hand => hand.visible).length;
+        handStatus = count ? `Hands detected: ${count}` : 'Hand tracking ready — no hand detected';
       }
     };
     handWorker.onerror = event => stopHandTracking(new Error(event.message));
@@ -117,6 +118,7 @@ async function detectHands() {
 function stopHandTracking(error) {
   handWorker?.terminate();
   handWorker = null;
+  hands.forEach(hand => cancelPointer(hand.pointer));
   hands = [];
   handBusy = false;
   handStatus = 'Hand tracking failed. See the browser console.';
@@ -156,7 +158,8 @@ function handTrackingWorker() {
         const result = detector.detectForVideo(data.frame, data.timestamp);
         self.postMessage({ backend, inferenceMs: performance.now() - start,
           hands: result.landmarks.map(landmarks => ({
-            wrist: landmarks[0], thumb: landmarks[4], index: landmarks[8],
+            wrist: landmarks[0], palm: landmarks[9],
+            thumb: landmarks[4], index: landmarks[8],
           })) });
       }
     } catch (error) {
@@ -255,6 +258,7 @@ function draw() {
   }
 
   smoothFaceRegions();
+  smoothHandPointers();
   push();
   translate(width, 0);
   scale(-1, 1);
@@ -264,19 +268,23 @@ function draw() {
   const displayed = visibleRegions();
   displayed.forEach(region => distortRegion(region, view));
   displayed.forEach(region => drawRegion(region, region.colorIndex, view));
-  if (dragStart) {
-    drawRegion(makeRegion(dragStart, videoPoint(view)), nextRegionColor, view);
+  for (const pointer of [mousePointer, ...hands.filter(hand => hand.visible).map(hand => hand.pointer)]) {
+    if (pointer.dragStart) {
+      drawRegion(makeRegion(pointer.dragStart, videoPoint(view, pointer)), nextRegionColor, view);
+    }
   }
   drawFingertips(view);
   drawFaceStatus();
 }
 
 function updateHands(detections) {
+  const now = millis();
   const unmatched = new Set(hands);
   hands = detections.map(detection => {
     let match = null;
     let nearest = 0.35;
     for (const previous of unmatched) {
+      if (!previous.visible && now - previous.lastSeen > 250) continue;
       const distance = Math.hypot(detection.wrist.x - previous.wrist.x,
         detection.wrist.y - previous.wrist.y);
       if (distance < nearest) {
@@ -285,8 +293,95 @@ function updateHands(detections) {
       }
     }
     unmatched.delete(match);
-    return { ...detection, id: match ? match.id : nextHandId++ };
+    const id = match ? match.id : nextHandId++;
+    const hand = { ...detection, id, visible: true, lastSeen: now,
+      pointer: match ? match.pointer : createPointer(`hand-${id}`, true),
+      pinched: match ? match.pinched : false,
+      display: match ? match.display : Object.fromEntries(
+        ['thumb', 'index', 'wrist', 'palm'].map(key => [key, { ...detection[key] }])) };
+    return hand;
   });
+  unmatched.forEach(hand => {
+    if (now - hand.lastSeen <= 250) {
+      // A brief tracking miss should not reset a pinch or multi-click sequence.
+      hand.visible = false;
+      hands.push(hand);
+    } else {
+      cancelPointer(hand.pointer);
+    }
+  });
+}
+
+function smoothHandPointers() {
+  const amount = 1 - Math.exp(-deltaTime / handSmoothingMs);
+  for (const hand of hands) {
+    if (!hand.visible) continue;
+    for (const key of ['thumb', 'index', 'wrist', 'palm']) {
+      for (const axis of ['x', 'y']) {
+        hand.display[key][axis] += (hand[key][axis] - hand.display[key][axis]) * amount;
+      }
+    }
+    updateHandPointer(hand);
+  }
+}
+
+function handPalmPixels(hand) {
+  const { wrist, palm } = hand.display;
+  return Math.max(1, Math.hypot((wrist.x - palm.x) * video.elt.videoWidth,
+    (wrist.y - palm.y) * video.elt.videoHeight));
+}
+
+function pinchRadius(hand, view) {
+  return handPalmPixels(hand) * view.width / video.elt.videoWidth *
+    (hand.pinched ? pinchOpenRatio : pinchCloseRatio);
+}
+
+function createPointer(id, isHand = false) {
+  return { id, x: 0, y: 0, interaction: null, pendingClick: null, dragStart: null,
+    dragThreshold: isHand ? 18 : 3, dragDelay: isHand ? 160 : 0,
+    clickTolerance: isHand ? 60 : 8, clickDelay: isHand ? 900 : 400 };
+}
+
+function cancelPointer(pointer) {
+  pointer.interaction = null;
+  pointer.dragStart = null;
+  if (pointer.pendingClick) clearTimeout(pointer.pendingClick.timer);
+  pointer.pendingClick = null;
+}
+
+function updateHandPointer(hand) {
+  const view = getVideoView();
+  if (!view) return;
+  const pointer = hand.pointer;
+  const { thumb, index } = hand.display;
+  const previousX = pointer.x;
+  const previousY = pointer.y;
+  pointer.x = view.x + (1 - thumb.x) * view.width;
+  pointer.y = view.y + thumb.y * view.height;
+  // Use hand translation to distinguish a drag from opening/closing the fingers.
+  pointer.motionX = view.x + (1 - hand.display.wrist.x) * view.width;
+  pointer.motionY = view.y + hand.display.wrist.y * view.height;
+  const distance = (a, b) => Math.hypot(
+    (a.x - b.x) * video.elt.videoWidth, (a.y - b.y) * video.elt.videoHeight);
+  const palmPixels = handPalmPixels(hand);
+  const palmSize = palmPixels * view.width / video.elt.videoWidth;
+  pointer.dragThreshold = Math.max(18, palmSize * 0.25);
+  pointer.clickTolerance = Math.max(60, palmSize * 0.8);
+  // Relative to palm size, with separate close/open thresholds to prevent chatter.
+  const gap = distance(thumb, index) / palmPixels;
+  const pinched = gap < (hand.pinched ? pinchOpenRatio : pinchCloseRatio);
+  if (pinched && !hand.pinched) pointerPressed(pointer);
+  else if (pinched) pointerDragged(pointer);
+  else if (hand.pinched) {
+    // Opening the fingers must not turn a stationary pinch into a drag.
+    const { x, y } = pointer;
+    pointer.x = previousX;
+    pointer.y = previousY;
+    pointerReleased(pointer);
+    pointer.x = x;
+    pointer.y = y;
+  }
+  hand.pinched = pinched;
 }
 
 function drawFingertips(view) {
@@ -294,13 +389,22 @@ function drawFingertips(view) {
   stroke(0);
   strokeWeight(2);
   for (const hand of hands) {
-    const { thumb, index, id } = hand;
-    fill(`hsl(${Math.round(190 + id * 137.508) % 360}, 90%, 65%)`);
+    if (!hand.visible) continue;
+    const { thumb, index } = hand.display;
+    const hue = Math.round(190 + hand.id * 137.508) % 360;
+    const color = `hsl(${hue}, 90%, 65%)`;
     const tx = view.x + (1 - thumb.x) * view.width;
     const ty = view.y + thumb.y * view.height;
     const ix = view.x + (1 - index.x) * view.width;
     const iy = view.y + index.y * view.height;
-    triangle(tx, ty - 10, tx - 9, ty + 7, tx + 9, ty + 7);
+    noStroke();
+    fill(`hsla(${hue}, 90%, 65%, 0.18)`);
+    circle(tx, ty, pinchRadius(hand, view) * 2);
+    fill(color);
+    stroke(0);
+    const size = hand.pinched ? 1.4 : 1;
+    triangle(tx, ty - 10 * size, tx - 9 * size, ty + 7 * size,
+      tx + 9 * size, ty + 7 * size);
     circle(ix, iy, 18);
   }
   pop();
@@ -336,10 +440,10 @@ function getVideoView() {
 }
 
 // Store coordinates relative to the video so regions stay aligned on resize.
-function videoPoint(view) {
+function videoPoint(view, pointer = { x: mouseX, y: mouseY }) {
   return {
-    x: 1 - (constrain(mouseX, 0, width) - view.x) / view.width,
-    y: (constrain(mouseY, 0, height) - view.y) / view.height,
+    x: 1 - (constrain(pointer.x, 0, width) - view.x) / view.width,
+    y: (constrain(pointer.y, 0, height) - view.y) / view.height,
   };
 }
 
@@ -455,95 +559,118 @@ function drawRegion(region, index, view) {
 }
 
 function mousePressed() {
+  if (mouseButton !== LEFT) return;
+  mousePointer.x = mouseX;
+  mousePointer.y = mouseY;
+  return pointerPressed(mousePointer);
+}
+
+function mouseDragged() {
+  mousePointer.x = mouseX;
+  mousePointer.y = mouseY;
+  return pointerDragged(mousePointer);
+}
+
+function mouseReleased() {
+  mousePointer.x = mouseX;
+  mousePointer.y = mouseY;
+  return pointerReleased(mousePointer);
+}
+
+function pointerPressed(pointer) {
   const view = getVideoView();
-  if (mouseButton !== LEFT || !view ||
-      mouseX < 0 || mouseX >= width || mouseY < 0 || mouseY >= height) return;
-  const point = videoPoint(view);
+  if (!view ||
+      pointer.x < 0 || pointer.x >= width || pointer.y < 0 || pointer.y >= height) return;
+  const point = videoPoint(view, pointer);
   const targets = visibleRegions().reverse().filter(region =>
     point.x >= region.x && point.x <= region.x + region.width &&
     point.y >= region.y && point.y <= region.y + region.height);
   const target = targets[0];
   const editTarget = targets.find(region => !region.locked);
   let count = 1;
-  if (pendingClick) {
-    const repeat = target === pendingClick.target &&
-      millis() - pendingClick.time <= clickDelay &&
-      Math.hypot(mouseX - pendingClick.x, mouseY - pendingClick.y) < 8;
+  if (pointer.pendingClick) {
+    const repeat = target === pointer.pendingClick.target &&
+      millis() - pointer.pendingClick.time <= pointer.clickDelay &&
+      Math.hypot(pointer.x - pointer.pendingClick.x, pointer.y - pointer.pendingClick.y) < pointer.clickTolerance;
     if (repeat) {
-      count = pendingClick.count + 1;
-      clearTimeout(pendingClick.timer);
-      pendingClick = null;
+      count = pointer.pendingClick.count + 1;
+      clearTimeout(pointer.pendingClick.timer);
+      pointer.pendingClick = null;
     } else {
-      finishClick();
+      finishClick(pointer);
     }
   }
-  interaction = { point, target, editTarget, count, x: mouseX, y: mouseY,
-    originalX: editTarget?.x, originalY: editTarget?.y, moved: false };
-  dragStart = count === 1 && !target?.locked ? point : null;
+  pointer.interaction = { point, target, editTarget, count, x: pointer.x, y: pointer.y,
+    motionX: pointer.motionX ?? pointer.x, motionY: pointer.motionY ?? pointer.y,
+    originalX: editTarget?.x, originalY: editTarget?.y, moved: false, pressedAt: millis() };
+  pointer.dragStart = count === 1 && !target?.locked ? point : null;
   return false;
 }
 
-function mouseDragged() {
-  if (!interaction) return;
-  if (Math.hypot(mouseX - interaction.x, mouseY - interaction.y) >= 3) {
-    interaction.moved = true;
+function pointerDragged(pointer) {
+  if (!pointer.interaction) return;
+  if (millis() - pointer.interaction.pressedAt >= pointer.dragDelay &&
+      Math.hypot((pointer.motionX ?? pointer.x) - pointer.interaction.motionX,
+        (pointer.motionY ?? pointer.y) - pointer.interaction.motionY) >= pointer.dragThreshold) {
+    pointer.interaction.moved = true;
   }
   const view = getVideoView();
-  if (view && interaction.count === 2 && interaction.editTarget && interaction.moved) {
-    const point = videoPoint(view);
-    const target = interaction.editTarget;
-    target.x = constrain(interaction.originalX + point.x - interaction.point.x,
+  if (view && pointer.interaction.count === 2 && pointer.interaction.editTarget && pointer.interaction.moved) {
+    const point = videoPoint(view, pointer);
+    const target = pointer.interaction.editTarget;
+    target.x = constrain(pointer.interaction.originalX + point.x - pointer.interaction.point.x,
       0, 1 - target.width);
-    target.y = constrain(interaction.originalY + point.y - interaction.point.y,
+    target.y = constrain(pointer.interaction.originalY + point.y - pointer.interaction.point.y,
       0, 1 - target.height);
   }
   return false;
 }
 
-function finishClick() {
-  if (!pendingClick) return;
-  clearTimeout(pendingClick.timer);
-  if (pendingClick.count === 1 &&
-      [...regions, ...faceRegions].includes(pendingClick.target)) {
-    pendingClick.target.effect = ((pendingClick.target.effect || 0) + 1) % 4;
+function finishClick(pointer = mousePointer) {
+  if (!pointer.pendingClick) return;
+  clearTimeout(pointer.pendingClick.timer);
+  if (pointer.pendingClick.count === 1 &&
+      [...regions, ...faceRegions].includes(pointer.pendingClick.target)) {
+    pointer.pendingClick.target.effect = ((pointer.pendingClick.target.effect || 0) + 1) % 4;
   }
-  pendingClick = null;
+  pointer.pendingClick = null;
 }
 
-function mouseReleased() {
-  if (!interaction) return;
-  mouseDragged();
+function pointerReleased(pointer) {
+  if (!pointer.interaction) return;
+  pointerDragged(pointer);
   const view = getVideoView();
   if (view) {
-    const end = videoPoint(view);
-    const region = makeRegion(interaction.point, end);
+    const end = videoPoint(view, pointer);
+    const region = makeRegion(pointer.interaction.point, end);
     const dragWidth = region.width * view.width;
     const dragHeight = region.height * view.height;
-    if (interaction.count === 1 && !interaction.target?.locked &&
-        dragWidth >= 3 && dragHeight >= 3) {
+    if (pointer.interaction.count === 1 && !pointer.interaction.target?.locked &&
+        pointer.interaction.moved && dragWidth >= 3 && dragHeight >= 3) {
       region.colorIndex = nextRegionColor++;
       region.effect = 0;
       regions.push(region);
-    } else if (!interaction.moved && interaction.target &&
-        mouseX >= 0 && mouseX < width && mouseY >= 0 && mouseY < height) {
-      if (interaction.count === 3) {
-        if (interaction.editTarget) {
-          regions.splice(regions.indexOf(interaction.editTarget), 1);
+    } else if (!pointer.interaction.moved && pointer.interaction.target &&
+        pointer.x >= 0 && pointer.x < width && pointer.y >= 0 && pointer.y < height) {
+      if (pointer.interaction.count === 3) {
+        if (pointer.interaction.editTarget) {
+          const index = regions.indexOf(pointer.interaction.editTarget);
+          if (index >= 0) regions.splice(index, 1);
         }
       } else {
-        pendingClick = { target: interaction.target, count: interaction.count,
-          x: mouseX, y: mouseY, time: millis(),
-          timer: setTimeout(finishClick, clickDelay) };
+        pointer.pendingClick = { target: pointer.interaction.target, count: pointer.interaction.count,
+          x: pointer.x, y: pointer.y, time: millis(),
+          timer: setTimeout(() => finishClick(pointer), pointer.clickDelay) };
       }
     }
   }
-  interaction = null;
-  dragStart = null;
+  pointer.interaction = null;
+  pointer.dragStart = null;
   return false;
 }
 
 function windowResized() {
-  interaction = null;
-  dragStart = null;
+  cancelPointer(mousePointer);
+  hands.forEach(hand => cancelPointer(hand.pointer));
   resizeCanvas(windowWidth, windowHeight);
 }
