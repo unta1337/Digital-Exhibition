@@ -3,6 +3,13 @@ let effectBuffer;
 let noiseBuffer;
 let noiseContext;
 let faceDetector;
+let handWorker;
+let handBusy = false;
+let handTrackingStats = null;
+let hands = [];
+let nextHandId = 0;
+let handStatus = 'Waiting for webcam...';
+let lastHandDetectionTime = -1;
 let lastDetectionTime = -1;
 let faceTrackingStarted = false;
 let faceRegions = [];
@@ -37,6 +44,7 @@ async function startFaceTracking() {
   try {
     const vision = await Vision.FilesetResolver.forVisionTasks(
       'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/wasm');
+    startHandTracking();
     faceDetector = await Vision.FaceDetector.createFromOptions(vision, {
       baseOptions: {
         modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
@@ -50,6 +58,113 @@ async function startFaceTracking() {
     faceStatus = 'Face model could not load. Check your connection and browser console.';
     console.error('Could not start face detection:', error);
   }
+}
+
+function startHandTracking() {
+  handStatus = 'Loading hand model...';
+  try {
+    // An inline worker keeps this sketch usable without another local file.
+    const url = URL.createObjectURL(new Blob(
+      [`(${handTrackingWorker.toString()})()`], { type: 'text/javascript' }));
+    handWorker = new Worker(url);
+    URL.revokeObjectURL(url);
+    handWorker.onmessage = ({ data }) => {
+      if (data.error) {
+        stopHandTracking(new Error(data.error));
+      } else if (data.ready) {
+        handTrackingStats = { backend: data.backend };
+        requestAnimationFrame(detectHands);
+      } else {
+        updateHands(data.hands);
+        handBusy = false;
+        handTrackingStats = { backend: data.backend, inferenceMs: data.inferenceMs };
+        handStatus = hands.length ? `Hands detected: ${hands.length}` : 'Hand tracking ready — no hand detected';
+      }
+    };
+    handWorker.onerror = event => stopHandTracking(new Error(event.message));
+    handWorker.postMessage({ type: 'init' });
+  } catch (error) {
+    stopHandTracking(error);
+  }
+}
+
+async function detectHands() {
+  if (!handWorker) return;
+  requestAnimationFrame(detectHands);
+  // Only one frame may be in flight; never build up a queue of old camera frames.
+  if (handBusy || video.elt.readyState < 2 ||
+      video.elt.currentTime === lastHandDetectionTime) return;
+  handBusy = true;
+  lastHandDetectionTime = video.elt.currentTime;
+  let frame;
+  try {
+    const size = Math.min(1, 480 / Math.max(video.elt.videoWidth, video.elt.videoHeight));
+    frame = await createImageBitmap(video.elt, {
+      resizeWidth: Math.max(1, Math.round(video.elt.videoWidth * size)),
+      resizeHeight: Math.max(1, Math.round(video.elt.videoHeight * size)),
+    });
+    if (!handWorker) {
+      frame.close();
+      return;
+    }
+    handWorker.postMessage({ frame, timestamp: performance.now() }, [frame]);
+  } catch (error) {
+    frame?.close();
+    stopHandTracking(error);
+  }
+}
+
+function stopHandTracking(error) {
+  handWorker?.terminate();
+  handWorker = null;
+  hands = [];
+  handBusy = false;
+  handStatus = 'Hand tracking failed. See the browser console.';
+  console.error('Hand tracking failed:', error);
+}
+
+function handTrackingWorker() {
+  let detector;
+  let backend;
+  self.onmessage = async ({ data }) => {
+    try {
+      if (data.type === 'init') {
+        importScripts('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/vision_bundle.js');
+        const vision = await Vision.FilesetResolver.forVisionTasks(
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/wasm');
+        const options = {
+          baseOptions: {
+            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+            delegate: 'GPU',
+          },
+          runningMode: 'VIDEO', numHands: 2,
+          minHandDetectionConfidence: 0.6,
+          minHandPresenceConfidence: 0.6,
+          minTrackingConfidence: 0.6,
+        };
+        try {
+          detector = await Vision.HandLandmarker.createFromOptions(vision, options);
+          backend = 'GPU';
+        } catch {
+          options.baseOptions.delegate = 'CPU';
+          detector = await Vision.HandLandmarker.createFromOptions(vision, options);
+          backend = 'CPU';
+        }
+        self.postMessage({ ready: true, backend });
+      } else {
+        const start = performance.now();
+        const result = detector.detectForVideo(data.frame, data.timestamp);
+        self.postMessage({ backend, inferenceMs: performance.now() - start,
+          hands: result.landmarks.map(landmarks => ({
+            wrist: landmarks[0], thumb: landmarks[4], index: landmarks[8],
+          })) });
+      }
+    } catch (error) {
+      self.postMessage({ error: error.message });
+    } finally {
+      data.frame?.close();
+    }
+  };
 }
 
 function detectFaces() {
@@ -152,7 +267,43 @@ function draw() {
   if (dragStart) {
     drawRegion(makeRegion(dragStart, videoPoint(view)), nextRegionColor, view);
   }
+  drawFingertips(view);
   drawFaceStatus();
+}
+
+function updateHands(detections) {
+  const unmatched = new Set(hands);
+  hands = detections.map(detection => {
+    let match = null;
+    let nearest = 0.35;
+    for (const previous of unmatched) {
+      const distance = Math.hypot(detection.wrist.x - previous.wrist.x,
+        detection.wrist.y - previous.wrist.y);
+      if (distance < nearest) {
+        match = previous;
+        nearest = distance;
+      }
+    }
+    unmatched.delete(match);
+    return { ...detection, id: match ? match.id : nextHandId++ };
+  });
+}
+
+function drawFingertips(view) {
+  push();
+  stroke(0);
+  strokeWeight(2);
+  for (const hand of hands) {
+    const { thumb, index, id } = hand;
+    fill(`hsl(${Math.round(190 + id * 137.508) % 360}, 90%, 65%)`);
+    const tx = view.x + (1 - thumb.x) * view.width;
+    const ty = view.y + thumb.y * view.height;
+    const ix = view.x + (1 - index.x) * view.width;
+    const iy = view.y + index.y * view.height;
+    triangle(tx, ty - 10, tx - 9, ty + 7, tx + 9, ty + 7);
+    circle(ix, iy, 18);
+  }
+  pop();
 }
 
 function drawFaceStatus() {
@@ -160,9 +311,10 @@ function drawFaceStatus() {
   noStroke();
   textSize(14);
   fill(0, 180);
-  rect(12, 12, textWidth(faceStatus) + 20, 30);
+  rect(12, 12, Math.max(textWidth(faceStatus), textWidth(handStatus)) + 20, 52);
   fill(255);
   text(faceStatus, 22, 32);
+  text(handStatus, 22, 52);
   pop();
 }
 
