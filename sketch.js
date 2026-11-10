@@ -14,6 +14,8 @@ let interaction = null;
 let pendingClick = null;
 const clickDelay = 400;
 const faceSmoothingMs = 90; // Higher values are smoother but follow more slowly.
+const faceMinConfidence = 0.8;
+const faceConfirmFrames = 3;
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
@@ -41,7 +43,7 @@ async function startFaceTracking() {
         delegate: 'CPU',
       },
       runningMode: 'VIDEO',
-      minDetectionConfidence: 0.5,
+      minDetectionConfidence: faceMinConfidence,
     });
     detectFaces();
   } catch (error) {
@@ -57,7 +59,8 @@ function detectFaces() {
       lastDetectionTime = video.elt.currentTime;
       const { detections } = faceDetector.detectForVideo(video.elt, performance.now());
       updateFaceRegions(detections);
-      faceStatus = detections.length ? `Faces detected: ${detections.length}` : 'Face detection ready — no face detected';
+      const count = faceRegions.filter(region => region.visible).length;
+      faceStatus = count ? `Faces detected: ${count}` : 'Face detection ready — no face confirmed';
     }
     setTimeout(detectFaces, 50);
   } catch (error) {
@@ -82,6 +85,7 @@ function updateFaceRegions(faces) {
   faceRegions.forEach(region => { region.visible = false; });
 
   for (const face of faces) {
+    if ((face.categories?.[0]?.score ?? 0) < faceMinConfidence) continue;
     const box = face.boundingBox;
     const x = constrain(box.originX / vw, 0, 1);
     const y = constrain(box.originY / vh, 0, 1);
@@ -107,9 +111,12 @@ function updateFaceRegions(faces) {
       faceRegions.push(match);
     }
     unmatched.delete(match);
+    match.hits = (match.hits || 0) + 1;
     Object.assign(match, { target: { x, y, width: w, height: h },
-      visible: true, lastSeen: now });
+      visible: match.hits >= faceConfirmFrames, lastSeen: now });
   }
+  // A missed detection breaks the confirmation sequence.
+  unmatched.forEach(region => { region.hits = 0; });
 }
 
 function smoothFaceRegions() {
