@@ -23,6 +23,7 @@ let faceTrackingStarted = false;
 let faceRegions = [];
 let faceStatus = 'Waiting for webcam permission...';
 let regions = [];
+let showDebug = false;
 let nextRegionColor = 0;
 const mousePointer = createPointer('mouse');
 const faceSmoothingMs = 90; // Higher values are smoother but follow more slowly.
@@ -335,7 +336,7 @@ function draw() {
     }
   }
   drawFingertips(view);
-  drawFaceStatus();
+  if (showDebug) drawFaceStatus();
 }
 
 function drawLoadingScreen() {
@@ -345,7 +346,7 @@ function drawLoadingScreen() {
   fill(255);
   textAlign(CENTER, CENTER);
   textSize(24);
-  text('loagind...', width / 2, height / 2);
+  text('Loading...', width / 2, height / 2);
   pop();
 }
 
@@ -739,6 +740,16 @@ function pointerReleased(pointer) {
   pointer.interaction = null;
   pointer.dragStart = null;
   return false;
+}
+
+function keyPressed(event) {
+  if (event?.repeat) return;
+  if (key.toLowerCase() === 'd') showDebug = !showDebug;
+  if (key.toLowerCase() === 'q') {
+    regions = [];
+    cancelPointer(mousePointer);
+    hands.forEach(hand => cancelPointer(hand.pointer));
+  }
 }
 
 function windowResized() {
