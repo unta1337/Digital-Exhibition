@@ -1,8 +1,16 @@
 let video;
 let effectBuffer;
+let effectContext;
+let mosaicBuffer;
+let mosaicContext;
 let noiseBuffer;
 let noiseContext;
-let faceDetector;
+let faceWorker;
+let faceBusy = false;
+let faceReady = false;
+let handReady = false;
+let faceTrackingStats = null;
+let lastFaceRequestTime = -Infinity;
 let handWorker;
 let handBusy = false;
 let handTrackingStats = null;
@@ -27,6 +35,9 @@ const pinchOpenRatio = 0.55;
 function setup() {
   createCanvas(windowWidth, windowHeight);
   effectBuffer = document.createElement('canvas');
+  effectContext = effectBuffer.getContext('2d');
+  mosaicBuffer = document.createElement('canvas');
+  mosaicContext = mosaicBuffer.getContext('2d');
   noiseBuffer = document.createElement('canvas');
   noiseBuffer.width = noiseBuffer.height = 64;
   noiseContext = noiseBuffer.getContext('2d', { willReadFrequently: true });
@@ -36,42 +47,65 @@ function setup() {
   cursor('crosshair');
 }
 
-async function startFaceTracking() {
+function createTrackingWorker() {
+  const url = URL.createObjectURL(new Blob(
+    [`(${trackingWorker.toString()})()`], { type: 'text/javascript' }));
+  try {
+    return new Worker(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function startFaceTracking() {
   // Camera metadata can change more than once; keep one model and one loop.
   if (faceTrackingStarted) return;
   faceTrackingStarted = true;
   faceStatus = 'Loading face model...';
+  startHandTracking();
   try {
-    const vision = await Vision.FilesetResolver.forVisionTasks(
-      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/wasm');
-    startHandTracking();
-    faceDetector = await Vision.FaceDetector.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
-        delegate: 'CPU',
-      },
-      runningMode: 'VIDEO',
-      minDetectionConfidence: faceMinConfidence,
-    });
-    detectFaces();
+    faceWorker = createTrackingWorker();
+    faceWorker.onmessage = ({ data }) => {
+      if (data.error) {
+        stopFaceTracking(new Error(data.error));
+      } else if (data.ready) {
+        faceReady = true;
+        requestAnimationFrame(detectFaces);
+      } else {
+        faceBusy = false;
+        faceTrackingStats = { inferenceMs: data.inferenceMs };
+        updateFaceRegions(data.detections, data.width, data.height);
+        const count = faceRegions.filter(region => region.visible).length;
+        faceStatus = count ? `Faces detected: ${count}` : 'Face detection ready — no face confirmed';
+      }
+    };
+    faceWorker.onerror = event => stopFaceTracking(new Error(event.message));
+    faceWorker.postMessage({ type: 'init', kind: 'face', confidence: faceMinConfidence });
   } catch (error) {
-    faceStatus = 'Face model could not load. Check your connection and browser console.';
-    console.error('Could not start face detection:', error);
+    stopFaceTracking(error);
   }
+}
+
+function stopFaceTracking(error) {
+  faceWorker?.terminate();
+  faceWorker = null;
+  faceReady = false;
+  faceBusy = false;
+  faceRegions = [];
+  faceStatus = 'Face detection failed. See the browser console for details.';
+  console.error('Face detection failed:', error);
 }
 
 function startHandTracking() {
   handStatus = 'Loading hand model...';
   try {
     // An inline worker keeps this sketch usable without another local file.
-    const url = URL.createObjectURL(new Blob(
-      [`(${handTrackingWorker.toString()})()`], { type: 'text/javascript' }));
-    handWorker = new Worker(url);
-    URL.revokeObjectURL(url);
+    handWorker = createTrackingWorker();
     handWorker.onmessage = ({ data }) => {
       if (data.error) {
         stopHandTracking(new Error(data.error));
       } else if (data.ready) {
+        handReady = true;
         handTrackingStats = { backend: data.backend };
         requestAnimationFrame(detectHands);
       } else {
@@ -83,7 +117,7 @@ function startHandTracking() {
       }
     };
     handWorker.onerror = event => stopHandTracking(new Error(event.message));
-    handWorker.postMessage({ type: 'init' });
+    handWorker.postMessage({ type: 'init', kind: 'hand' });
   } catch (error) {
     stopHandTracking(error);
   }
@@ -118,6 +152,7 @@ async function detectHands() {
 function stopHandTracking(error) {
   handWorker?.terminate();
   handWorker = null;
+  handReady = false;
   hands.forEach(hand => cancelPointer(hand.pointer));
   hands = [];
   handBusy = false;
@@ -125,15 +160,28 @@ function stopHandTracking(error) {
   console.error('Hand tracking failed:', error);
 }
 
-function handTrackingWorker() {
+function trackingWorker() {
   let detector;
   let backend;
+  let kind;
   self.onmessage = async ({ data }) => {
     try {
       if (data.type === 'init') {
+        kind = data.kind;
         importScripts('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/vision_bundle.js');
         const vision = await Vision.FilesetResolver.forVisionTasks(
           'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.2/wasm');
+        if (kind === 'face') {
+          detector = await Vision.FaceDetector.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO', minDetectionConfidence: data.confidence,
+          });
+          self.postMessage({ ready: true });
+          return;
+        }
         const options = {
           baseOptions: {
             modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
@@ -156,6 +204,12 @@ function handTrackingWorker() {
       } else {
         const start = performance.now();
         const result = detector.detectForVideo(data.frame, data.timestamp);
+        if (kind === 'face') {
+          self.postMessage({ detections: result.detections,
+            width: data.frame.width, height: data.frame.height,
+            inferenceMs: performance.now() - start });
+          return;
+        }
         self.postMessage({ backend, inferenceMs: performance.now() - start,
           hands: result.landmarks.map(landmarks => ({
             wrist: landmarks[0], palm: landmarks[9],
@@ -170,21 +224,30 @@ function handTrackingWorker() {
   };
 }
 
-function detectFaces() {
+async function detectFaces() {
+  if (!faceWorker) return;
+  requestAnimationFrame(detectFaces);
+  if (faceBusy || video.elt.readyState < 2 ||
+      video.elt.currentTime === lastDetectionTime ||
+      performance.now() - lastFaceRequestTime < 50) return;
+  faceBusy = true;
+  lastDetectionTime = video.elt.currentTime;
+  lastFaceRequestTime = performance.now();
+  let frame;
   try {
-    // Only process new camera frames, independently of the artwork's draw loop.
-    if (video.elt.readyState >= 2 && video.elt.currentTime !== lastDetectionTime) {
-      lastDetectionTime = video.elt.currentTime;
-      const { detections } = faceDetector.detectForVideo(video.elt, performance.now());
-      updateFaceRegions(detections);
-      const count = faceRegions.filter(region => region.visible).length;
-      faceStatus = count ? `Faces detected: ${count}` : 'Face detection ready — no face confirmed';
+    const size = Math.min(1, 640 / Math.max(video.elt.videoWidth, video.elt.videoHeight));
+    frame = await createImageBitmap(video.elt, {
+      resizeWidth: Math.max(1, Math.round(video.elt.videoWidth * size)),
+      resizeHeight: Math.max(1, Math.round(video.elt.videoHeight * size)),
+    });
+    if (!faceWorker) {
+      frame.close();
+      return;
     }
-    setTimeout(detectFaces, 50);
+    faceWorker.postMessage({ frame, timestamp: performance.now() }, [frame]);
   } catch (error) {
-    faceRegions = [];
-    faceStatus = 'Face detection failed. See the browser console for details.';
-    console.error('Face detection failed:', error);
+    frame?.close();
+    stopFaceTracking(error);
   }
 }
 
@@ -193,9 +256,7 @@ function visibleRegions() {
     .sort((a, b) => a.colorIndex - b.colorIndex);
 }
 
-function updateFaceRegions(faces) {
-  const vw = video.elt.videoWidth;
-  const vh = video.elt.videoHeight;
+function updateFaceRegions(faces, vw = video.elt.videoWidth, vh = video.elt.videoHeight) {
   if (!vw || !vh) return;
   const now = millis();
   faceRegions = faceRegions.filter(region => now - region.lastSeen < 750);
@@ -249,11 +310,10 @@ function smoothFaceRegions() {
 }
 
 function draw() {
-  background(0);
-
   const view = getVideoView();
-  if (!view) {
-    drawFaceStatus();
+  if (!view || video.elt.readyState < 2 || !faceReady || !handReady ||
+      !faceTrackingStats || !Number.isFinite(handTrackingStats?.inferenceMs)) {
+    drawLoadingScreen();
     return;
   }
 
@@ -262,7 +322,8 @@ function draw() {
   push();
   translate(width, 0);
   scale(-1, 1);
-  image(video, view.x, view.y, view.width, view.height);
+  // Draw the video directly, avoiding p5's extra intermediate video canvas.
+  drawingContext.drawImage(video.elt, view.x, view.y, view.width, view.height);
   pop();
 
   const displayed = visibleRegions();
@@ -275,6 +336,17 @@ function draw() {
   }
   drawFingertips(view);
   drawFaceStatus();
+}
+
+function drawLoadingScreen() {
+  background('#00b140');
+  push();
+  noStroke();
+  fill(255);
+  textAlign(CENTER, CENTER);
+  textSize(24);
+  text('loagind...', width / 2, height / 2);
+  pop();
 }
 
 function updateHands(detections) {
@@ -463,22 +535,15 @@ function distortRegion(region, view) {
   const bottom = Math.min(height, view.y + (region.y + region.height) * view.height);
   if (right <= x || bottom <= y) return;
 
-  // Snapshot just this rectangle from the current frame, including earlier effects.
-  // Reuse one buffer and account for the display's pixel density when copying.
-  if (effectBuffer.width !== width || effectBuffer.height !== height) {
-    effectBuffer.width = width;
-    effectBuffer.height = height;
-  }
   const sourceWidth = right - x;
   const sourceHeight = bottom - y;
   const density = pixelDensity();
-  effectBuffer.getContext('2d').drawImage(drawingContext.canvas,
-    x * density, y * density, sourceWidth * density, sourceHeight * density,
-    0, 0, sourceWidth, sourceHeight);
   const effect = region.effect || 0;
   if (effect === 3) {
     // Shuffle sampled colors into static, preserving this region's palette.
-    noiseContext.drawImage(effectBuffer, 0, 0, sourceWidth, sourceHeight, 0, 0, 64, 64);
+    noiseContext.drawImage(drawingContext.canvas,
+      x * density, y * density, sourceWidth * density, sourceHeight * density,
+      0, 0, 64, 64);
     const noisePixels = noiseContext.getImageData(0, 0, 64, 64);
     const pixels = new Uint32Array(noisePixels.data.buffer);
     for (let i = pixels.length - 1; i > 0; i--) {
@@ -496,34 +561,41 @@ function distortRegion(region, view) {
     return;
   }
   if (effect === 1) {
-    // Enlarge tiny samples into mosaic tiles, with a bounded number of tiles.
-    const tileSize = Math.max(12, (right - x) / 24, (bottom - y) / 24);
+    // Downsample once, then enlarge without interpolation instead of drawing every tile.
+    const tileSize = Math.max(12, sourceWidth / 24, sourceHeight / 24);
+    const columns = Math.ceil(sourceWidth / tileSize);
+    const rows = Math.ceil(sourceHeight / tileSize);
+    if (mosaicBuffer.width !== columns) mosaicBuffer.width = columns;
+    if (mosaicBuffer.height !== rows) mosaicBuffer.height = rows;
+    mosaicContext.imageSmoothingEnabled = false;
+    mosaicContext.drawImage(drawingContext.canvas,
+      x * density, y * density, sourceWidth * density, sourceHeight * density,
+      0, 0, columns, rows);
     drawingContext.save();
     drawingContext.imageSmoothingEnabled = false;
-    for (let top = y; top < bottom; top += tileSize) {
-      for (let left = x; left < right; left += tileSize) {
-        const w = Math.min(tileSize, right - left);
-        const h = Math.min(tileSize, bottom - top);
-        const sx = constrain(left + w / 2 - x,
-          0, sourceWidth - 1);
-        const sy = constrain(top + h / 2 - y,
-          0, sourceHeight - 1);
-        drawingContext.drawImage(effectBuffer, sx, sy, 1, 1, left, top, w, h);
-      }
-    }
+    drawingContext.drawImage(mosaicBuffer, x, y, sourceWidth, sourceHeight);
     drawingContext.restore();
     return;
   }
   if (effect === 2) {
+    // A single canvas draw snapshots its source before writing, including on overlap.
     drawingContext.save();
     drawingContext.translate(x + right, 0);
     drawingContext.scale(-1, 1);
-    drawingContext.drawImage(effectBuffer,
-      0, 0, sourceWidth, sourceHeight,
-      x, y, right - x, bottom - y);
+    drawingContext.drawImage(drawingContext.canvas,
+      x * density, y * density, sourceWidth * density, sourceHeight * density,
+      x, y, sourceWidth, sourceHeight);
     drawingContext.restore();
     return;
   }
+  // Ripple reads many strips, so take one snapshot before writing any of them.
+  if (effectBuffer.width !== width || effectBuffer.height !== height) {
+    effectBuffer.width = width;
+    effectBuffer.height = height;
+  }
+  effectContext.drawImage(drawingContext.canvas,
+    x * density, y * density, sourceWidth * density, sourceHeight * density,
+    0, 0, sourceWidth, sourceHeight);
   // A slight horizontal zoom leaves room for the ripple at the rectangle edges.
   const sampleWidth = sourceWidth * 0.9;
   const center = sourceWidth / 2;
