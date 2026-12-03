@@ -32,6 +32,10 @@ const faceConfirmFrames = 3;
 const handSmoothingMs = 45;
 const pinchCloseRatio = 0.35;
 const pinchOpenRatio = 0.55;
+const resetHoldMs = 3000;
+let resetHold = null;
+let resetButtonVisible = false;
+let resetFeedbackUntil = 0;
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
@@ -46,6 +50,10 @@ function setup() {
   video = createCapture(VIDEO, startFaceTracking);
   video.hide();
   cursor('crosshair');
+  window.addEventListener('blur', () => { resetHold = null; });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) resetHold = null;
+  });
 }
 
 function createTrackingWorker() {
@@ -314,10 +322,12 @@ function draw() {
   const view = getVideoView();
   if (!view || video.elt.readyState < 2 || !faceReady || !handReady ||
       !faceTrackingStats || !Number.isFinite(handTrackingStats?.inferenceMs)) {
+    resetButtonVisible = false;
     drawLoadingScreen();
     return;
   }
 
+  resetButtonVisible = true;
   smoothFaceRegions();
   smoothHandPointers();
   push();
@@ -337,6 +347,66 @@ function draw() {
   }
   drawFingertips(view);
   if (showDebug) drawFaceStatus();
+  drawResetButton();
+}
+
+function resetButtonBounds() {
+  const diameter = Math.min(128, Math.max(0, Math.min(width, height) - 40));
+  return { x: width - diameter - 20, y: 20, width: diameter, height: diameter };
+}
+
+function overResetButton(pointer) {
+  const bounds = resetButtonBounds();
+  return resetButtonVisible && Math.hypot(
+    pointer.x - bounds.x - bounds.width / 2,
+    pointer.y - bounds.y - bounds.height / 2) <= bounds.width / 2;
+}
+
+function resetConfiguration() {
+  regions = [];
+  faceRegions.forEach(region => { region.effect = 0; });
+  showDebug = false;
+  cancelPointer(mousePointer);
+  hands.forEach(hand => cancelPointer(hand.pointer));
+  nextRegionColor = faceRegions.reduce((next, region) => Math.max(next, region.colorIndex + 1), 0);
+}
+
+function drawResetButton() {
+  if (resetHold && (!overResetButton(resetHold.pointer) ||
+      (resetHold.pointer !== mousePointer &&
+        !hands.some(hand => hand.visible && hand.pointer === resetHold.pointer)))) {
+    resetHold = null;
+  }
+  const progress = resetHold ? Math.min(1, (millis() - resetHold.startedAt) / resetHoldMs) : 0;
+  if (progress === 1) {
+    resetConfiguration();
+    resetFeedbackUntil = millis() + 1200;
+  }
+  const bounds = resetButtonBounds();
+  const cx = bounds.x + bounds.width / 2;
+  const cy = bounds.y + bounds.height / 2;
+  push();
+  noStroke();
+  fill(20, 24, 30, 225);
+  circle(cx, cy, bounds.width);
+  noFill();
+  strokeWeight(5);
+  stroke(255, 35);
+  circle(cx, cy, bounds.width - 12);
+  if (progress > 0) {
+    stroke(100, 230, 170);
+    arc(cx, cy, bounds.width - 12, bounds.height - 12,
+      -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+  }
+  noStroke();
+  fill(255);
+  textSize(16);
+  textLeading(20);
+  textAlign(CENTER, CENTER);
+  const label = millis() < resetFeedbackUntil ? 'Reset\ncomplete' :
+    resetHold ? `Reset in\n${Math.ceil((1 - progress) * 3)}s` : 'Reset\nHold 3s';
+  text(label, cx, cy);
+  pop();
 }
 
 function drawLoadingScreen() {
@@ -416,6 +486,8 @@ function createPointer(id, isHand = false) {
 }
 
 function cancelPointer(pointer) {
+  if (resetHold?.pointer === pointer) resetHold = null;
+  pointer.uiPress = false;
   pointer.interaction = null;
   pointer.dragStart = null;
   if (pointer.pendingClick) clearTimeout(pointer.pendingClick.timer);
@@ -651,6 +723,12 @@ function mouseReleased() {
 }
 
 function pointerPressed(pointer) {
+  if (overResetButton(pointer)) {
+    cancelPointer(pointer);
+    pointer.uiPress = true;
+    if (!resetHold) resetHold = { pointer, startedAt: millis() };
+    return false;
+  }
   const view = getVideoView();
   if (!view ||
       pointer.x < 0 || pointer.x >= width || pointer.y < 0 || pointer.y >= height) return;
@@ -681,6 +759,10 @@ function pointerPressed(pointer) {
 }
 
 function pointerDragged(pointer) {
+  if (pointer.uiPress) {
+    if (resetHold?.pointer === pointer && !overResetButton(pointer)) resetHold = null;
+    return false;
+  }
   if (!pointer.interaction) return;
   if (millis() - pointer.interaction.pressedAt >= pointer.dragDelay &&
       Math.hypot((pointer.motionX ?? pointer.x) - pointer.interaction.motionX,
@@ -710,6 +792,11 @@ function finishClick(pointer = mousePointer) {
 }
 
 function pointerReleased(pointer) {
+  if (pointer.uiPress) {
+    if (resetHold?.pointer === pointer) resetHold = null;
+    pointer.uiPress = false;
+    return false;
+  }
   if (!pointer.interaction) return;
   pointerDragged(pointer);
   const view = getVideoView();
