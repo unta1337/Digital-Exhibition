@@ -1,10 +1,10 @@
 let video;
-let effectBuffer;
-let effectContext;
 let mosaicBuffer;
 let mosaicContext;
 let noiseBuffer;
 let noiseContext;
+let pixelSortBuffer;
+let pixelSortContext;
 let faceWorker;
 let faceBusy = false;
 let faceReady = false;
@@ -39,14 +39,14 @@ let resetFeedbackUntil = 0;
 
 function setup() {
   createCanvas(windowWidth, windowHeight);
-  effectBuffer = document.createElement('canvas');
-  effectContext = effectBuffer.getContext('2d');
   mosaicBuffer = document.createElement('canvas');
   mosaicContext = mosaicBuffer.getContext('2d');
   noiseBuffer = document.createElement('canvas');
   noiseBuffer.width = noiseBuffer.height = 64;
   noiseContext = noiseBuffer.getContext('2d', { willReadFrequently: true });
   noiseContext.imageSmoothingEnabled = false;
+  pixelSortBuffer = document.createElement('canvas');
+  pixelSortContext = pixelSortBuffer.getContext('2d', { willReadFrequently: true });
   video = createCapture(VIDEO, startFaceTracking);
   video.hide();
   cursor('crosshair');
@@ -601,6 +601,49 @@ function makeRegion(start, end) {
   };
 }
 
+function sortPixelRows(image) {
+  const pixels = new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height);
+  const row = new Uint32Array(image.width);
+  const brightness = new Uint8Array(image.width);
+  const counts = new Uint32Array(256);
+  const offsets = new Uint32Array(256);
+  for (let y = 0; y < image.height; y++) {
+    counts.fill(0);
+    const start = y * image.width;
+    for (let x = 0; x < image.width; x++) {
+      const i = (start + x) * 4;
+      const value = (54 * image.data[i] + 183 * image.data[i + 1] + 19 * image.data[i + 2]) >> 8;
+      brightness[x] = value;
+      counts[value]++;
+    }
+    let offset = 0;
+    for (let value = 0; value < 256; value++) {
+      offsets[value] = offset;
+      offset += counts[value];
+    }
+    for (let x = 0; x < image.width; x++) row[offsets[brightness[x]]++] = pixels[start + x];
+    pixels.set(row, start);
+  }
+}
+
+function stretchSortedRows(image) {
+  const pixels = new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height);
+  const row = new Uint32Array(image.width);
+  const samples = new Uint16Array(image.width);
+  for (let x = 0; x < image.width; x++) {
+    const remaining = 1 - x / Math.max(1, image.width - 1);
+    // Give the brightest colors more space, creating long horizontal streaks.
+    samples[x] = Math.round((1 - remaining * remaining * remaining) * (image.width - 1));
+  }
+  for (let y = 0; y < image.height; y++) {
+    const start = y * image.width;
+    row.set(pixels.subarray(start, start + image.width));
+    for (let x = 0; x < image.width; x++) {
+      pixels[start + x] = row[samples[x]];
+    }
+  }
+}
+
 function distortRegion(region, view) {
   const x = Math.max(0, view.x + (1 - region.x - region.width) * view.width);
   const y = Math.max(0, view.y + region.y * view.height);
@@ -612,6 +655,27 @@ function distortRegion(region, view) {
   const sourceHeight = bottom - y;
   const density = pixelDensity();
   const effect = region.effect || 0;
+  if (effect === 0) {
+    // Mosaic first: sort one sample per block, rather than every displayed pixel.
+    const blockSize = Math.max(6, sourceWidth / 96, sourceHeight / 96);
+    const sampleWidth = Math.max(1, Math.ceil(sourceWidth / blockSize));
+    const sampleHeight = Math.max(1, Math.ceil(sourceHeight / blockSize));
+    if (pixelSortBuffer.width !== sampleWidth) pixelSortBuffer.width = sampleWidth;
+    if (pixelSortBuffer.height !== sampleHeight) pixelSortBuffer.height = sampleHeight;
+    pixelSortContext.imageSmoothingEnabled = false;
+    pixelSortContext.drawImage(drawingContext.canvas,
+      x * density, y * density, sourceWidth * density, sourceHeight * density,
+      0, 0, sampleWidth, sampleHeight);
+    const image = pixelSortContext.getImageData(0, 0, sampleWidth, sampleHeight);
+    sortPixelRows(image);
+    stretchSortedRows(image);
+    pixelSortContext.putImageData(image, 0, 0);
+    drawingContext.save();
+    drawingContext.imageSmoothingEnabled = false;
+    drawingContext.drawImage(pixelSortBuffer, x, y, sourceWidth, sourceHeight);
+    drawingContext.restore();
+    return;
+  }
   if (effect === 3) {
     // Shuffle sampled colors into static, preserving this region's palette.
     noiseContext.drawImage(drawingContext.canvas,
@@ -660,32 +724,6 @@ function distortRegion(region, view) {
       x, y, sourceWidth, sourceHeight);
     drawingContext.restore();
     return;
-  }
-  // Ripple reads many strips, so take one snapshot before writing any of them.
-  if (effectBuffer.width !== width || effectBuffer.height !== height) {
-    effectBuffer.width = width;
-    effectBuffer.height = height;
-  }
-  effectContext.drawImage(drawingContext.canvas,
-    x * density, y * density, sourceWidth * density, sourceHeight * density,
-    0, 0, sourceWidth, sourceHeight);
-  // A slight horizontal zoom leaves room for the ripple at the rectangle edges.
-  const sampleWidth = sourceWidth * 0.9;
-  const center = sourceWidth / 2;
-  const time = millis() / 1000;
-  const stripHeight = Math.max(2, (bottom - y) / 80);
-
-  for (let top = y; top < bottom; top += stripHeight) {
-    const bandHeight = Math.min(stripHeight, bottom - top);
-    const phase = (top - y) / (bottom - y) * Math.PI * 6;
-    const wave = Math.sin(phase - time * 3 + region.colorIndex);
-    const sampleX = constrain(center - sampleWidth / 2 + wave * sourceWidth * 0.025,
-      0, sourceWidth - sampleWidth);
-    const sampleY = top - y;
-    const sampleHeight = bandHeight;
-    drawingContext.drawImage(effectBuffer,
-      sampleX, sampleY, sampleWidth, sampleHeight,
-      x, top, right - x, bandHeight);
   }
 }
 
